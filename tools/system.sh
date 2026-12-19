@@ -343,8 +343,114 @@ sys_acpi_method() {
 }
 ACPI_MKINITCPIO=/etc/initcpio/acpi_override/bc250-sleep-SSDT-S3.aml
 ACPI_MKINITCPIO_CONF=/etc/mkinitcpio.conf.d/bc250-sleep.conf
-ACPI_DRACUT_DIR=/etc/bc250-sleep/acpi
-ACPI_DRACUT_CONF=/etc/dracut.conf.d/bc250-sleep.conf
+ACPI_DRACUT_DIR=${BC250_ACPI_DRACUT_DIR:-/etc/bc250-sleep/acpi}
+ACPI_DRACUT_CONF_DIR=${BC250_DRACUT_CONF_D:-/etc/dracut.conf.d}
+ACPI_DRACUT_CONF=$ACPI_DRACUT_CONF_DIR/bc250-sleep.conf
+ACPI_SRC=${BC250_ACPI_SRC:-/etc/bc250-sleep/SSDT-S3.aml}
+STATE_DIR=${BC250_STATE_DIR:-/etc/bc250-sleep}
+
+# Inspect effective dracut configuration (main + merged vendor/etc drop-ins in version-sort order,
+# excluding bc250-sleep.conf). With mode "existing", prints active acpi_table_dir when
+# acpi_override="yes" is already active. With mode "later-conflict", prints the first merged
+# drop-in after bc250-sleep.conf that sets acpi_override or acpi_table_dir.
+sys_dracut_inspect() {
+	python3 - "$1" "${BC250_DRACUT_CONF_MAIN:-/etc/dracut.conf}" "${BC250_DRACUT_VENDOR_D:-/usr/lib/dracut/dracut.conf.d}" "$ACPI_DRACUT_CONF_DIR" <<'PY'
+import os, pathlib, re, sys
+mode, main_conf, vendor_d, conf_d = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
+def ver_key(name: str):
+    stem = name[:-5] if name.endswith(".conf") else name
+    parts = re.split(r'(\d+)', stem)
+    key = []
+    for p in parts:
+        if not p:
+            continue
+        if p.isdigit():
+            key.append((0, int(p)))
+        else:
+            # GNU filevercmp / sort -V order: '~' < digits < ASCII letters < non-alnum punctuation
+            key.append((1, [-1 if c == '~' else (ord(c) if c.isalpha() else ord(c) + 256) for c in p]))
+    return key
+dropins = {}
+if vendor_d.is_dir():
+    for p in vendor_d.glob("*.conf"):
+        if p.name != "bc250-sleep.conf" and p.is_file():
+            dropins[p.name] = p
+if conf_d.is_dir():
+    for p in conf_d.glob("*.conf"):
+        if p.name == "bc250-sleep.conf":
+            continue
+        if p.is_symlink() and os.readlink(p) == "/dev/null":
+            dropins.pop(p.name, None)
+        elif p.is_file():
+            dropins[p.name] = p
+ordered = [dropins[k] for k in sorted(dropins, key=ver_key)]
+if mode == "later-conflict":
+    bc_key = ver_key("bc250-sleep.conf")
+    for p in ordered:
+        if ver_key(p.name) <= bc_key:
+            continue
+        for raw in p.read_text(errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if re.match(r'^acpi_(override|table_dir)\s*\+?=', line):
+                print(p.name)
+                raise SystemExit(0)
+    raise SystemExit(0)
+
+files = ([main_conf] if main_conf.is_file() else []) + ordered
+override = None
+table_dir = None
+for p in files:
+    for raw in p.read_text(errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r'^acpi_override\s*(\+?=)\s*(.*)$', line)
+        if m:
+            val = m.group(2).split("#", 1)[0].strip().strip('"\'')
+            if m.group(1) == "=":
+                override = (val == "yes")
+            elif val == "yes":
+                override = True
+            continue
+        m = re.match(r'^acpi_table_dir\s*=\s*(.+)$', line)
+        if m:
+            val = m.group(1).split("#", 1)[0].strip().strip('"\'').rstrip("/")
+            table_dir = val or None
+if override and table_dir:
+    print(table_dir)
+PY
+}
+
+sys_dracut_existing_acpi_dir() {
+	sys_dracut_inspect existing
+}
+
+sys_dracut_later_conflict() {
+	sys_dracut_inspect later-conflict
+}
+
+sys_ostree_regen_info() {
+	python3 - <<'PY'
+import json, subprocess
+try:
+    deps = json.loads(subprocess.check_output(["rpm-ostree", "status", "--json"], text=True))["deployments"]
+except Exception:
+    raise SystemExit(1)
+pending = next((d for d in deps if d.get("staged")), None)
+if pending is None and deps and not deps[0].get("booted"):
+    pending = deps[0]
+booted = next((d for d in deps if d.get("booted")), None)
+target = pending or booted
+if not target:
+    raise SystemExit(1)
+print("true" if pending is not None else "false")
+print("true" if target.get("regenerate-initramfs") else "false")
+for a in (target.get("initramfs-args") or []):
+    print(a)
+PY
+}
 
 sys_initramfs_update() {
 	case "$(sys_acpi_method)" in
@@ -357,14 +463,38 @@ sys_initramfs_update() {
 		;;
 	dracut)
 		if [ "$SYS" = ostree ]; then
-			# An initramfs built here, with this system's dracut configuration, from the next deployment on.
-			# Where that is on already (the user's), every update builds one with the table in it.
-			if rpm-ostree status --json 2> /dev/null | grep -q '"regenerate-initramfs" *: *true'; then
-				[ -e /etc/bc250-sleep/initramfs-enabled ] || { echo "the initramfs is built here already: the table goes in with the next update"; return 0; }
-				[ "${1:-}" = remove ] || return 0
-				rpm-ostree initramfs --disable >> "${LOG:-/dev/null}" 2>&1 && rm -f /etc/bc250-sleep/initramfs-enabled
+			local avail_mb info had_pending="false" regen="false" a
+			local -a args=()
+			avail_mb=$(df -BM --output=avail /boot 2> /dev/null | tail -n1 | tr -dc '0-9')
+			if [ "${1:-}" != remove ] && [ -n "$avail_mb" ] && [ "$avail_mb" -lt 300 ]; then
+				echo "note: /boot has ${avail_mb}M free; ostree-finalize-staged may fail if multiple deployments are pinned"
+			fi
+			if ! info=$(sys_ostree_regen_info 2> /dev/null); then
+				echo "could not inspect rpm-ostree deployment state"
+				return 1
+			fi
+			had_pending=$(printf '%s\n' "$info" | sed -n '1p')
+			regen=$(printf '%s\n' "$info" | sed -n '2p')
+			while IFS= read -r a; do
+				[ -n "$a" ] && args+=("--arg=$a")
+			done < <(printf '%s\n' "$info" | tail -n +3)
+			if [ "$regen" = true ]; then
+				if [ "${1:-}" = remove ] && [ -e "$STATE_DIR/initramfs-enabled" ]; then
+					rpm-ostree initramfs --disable >> "${LOG:-/dev/null}" 2>&1 && rm -f "$STATE_DIR/initramfs-enabled"
+				elif [ "$had_pending" = true ]; then
+					echo "a pending rpm-ostree deployment already exists: reboot before updating initramfs"
+					return 1
+				else
+					# Pre-existing regenerate-initramfs on booted deployment (e.g. SSDT-CST.aml): toggle to rebuild now,
+					# preserving --arg; rollback pending deployment via cleanup -p if --enable fails.
+					rpm-ostree initramfs --disable >> "${LOG:-/dev/null}" 2>&1 || return 1
+					if ! rpm-ostree initramfs --enable ${args[@]+"${args[@]}"} >> "${LOG:-/dev/null}" 2>&1; then
+						rpm-ostree cleanup -p >> "${LOG:-/dev/null}" 2>&1 || true
+						return 1
+					fi
+				fi
 			elif [ "${1:-}" != remove ]; then
-				rpm-ostree initramfs --enable >> "${LOG:-/dev/null}" 2>&1 && touch /etc/bc250-sleep/initramfs-enabled
+				rpm-ostree initramfs --enable >> "${LOG:-/dev/null}" 2>&1 && touch "$STATE_DIR/initramfs-enabled"
 			fi
 		else
 			dracut -f --regenerate-all >> "${LOG:-/dev/null}" 2>&1
@@ -376,9 +506,17 @@ sys_initramfs_update() {
 # The table configured for the boot (in the archive, or with the initramfs generator).
 sys_acpi_configured() {
 	case "$(sys_acpi_method)" in
-	steamos) [ -e "$ACPI_BOOT" ] && python3 /etc/bc250-sleep/acpi-archive.py has "$ACPI_BOOT" /etc/bc250-sleep/SSDT-S3.aml ;;
+	steamos) [ -e "$ACPI_BOOT" ] && python3 /etc/bc250-sleep/acpi-archive.py has "$ACPI_BOOT" "$ACPI_SRC" ;;
 	mkinitcpio) [ -f "$ACPI_MKINITCPIO" ] && [ -f "$ACPI_MKINITCPIO_CONF" ] ;;
-	dracut) [ -f "$ACPI_DRACUT_DIR/SSDT-S3.aml" ] && [ -f "$ACPI_DRACUT_CONF" ] ;;
+	dracut)
+		local existing
+		existing=$(sys_dracut_existing_acpi_dir || true)
+		if [ -n "$existing" ]; then
+			[ -f "$existing/bc250-sleep-SSDT-S3.aml" ]
+		else
+			[ -f "$ACPI_DRACUT_DIR/SSDT-S3.aml" ] && [ -f "$ACPI_DRACUT_CONF" ]
+		fi
+		;;
 	*) return 1 ;;
 	esac
 }
@@ -439,17 +577,75 @@ sys_acpi() {
 		fi
 		;;
 	dracut)
+		local existing conflict bak
+		if [ "$SYS" = ostree ]; then
+			local info had_pending regen
+			if ! info=$(sys_ostree_regen_info 2> /dev/null); then
+				echo "could not inspect rpm-ostree deployment state"
+				return 1
+			fi
+			had_pending=$(printf '%s\n' "$info" | sed -n '1p')
+			regen=$(printf '%s\n' "$info" | sed -n '2p')
+			if [ "$regen" = true ] && [ "$had_pending" = true ] &&
+				{ [ "$1" != remove ] || [ ! -e "$STATE_DIR/initramfs-enabled" ]; }; then
+				echo "a pending rpm-ostree deployment already exists: reboot before updating initramfs"
+				return 1
+			fi
+		fi
+		existing=$(sys_dracut_existing_acpi_dir || true)
+		if [ "$1" = add ] && [ -z "$existing" ]; then
+			conflict=$(sys_dracut_later_conflict || true)
+			if [ -n "$conflict" ]; then
+				echo "later dracut snippet $conflict overrides acpi_override/acpi_table_dir after bc250-sleep.conf"
+				return 1
+			fi
+		fi
+		bak=$(mktemp -d) || { echo "could not create backup directory"; return 1; }
+		if { [ -f "$ACPI_DRACUT_CONF" ] && ! cp -a "$ACPI_DRACUT_CONF" "$bak/conf"; } ||
+			{ [ -f "$ACPI_DRACUT_DIR/SSDT-S3.aml" ] && ! cp -a "$ACPI_DRACUT_DIR/SSDT-S3.aml" "$bak/old_s3"; } ||
+			{ [ -n "$existing" ] && [ -f "$existing/bc250-sleep-SSDT-S3.aml" ] && ! cp -a "$existing/bc250-sleep-SSDT-S3.aml" "$bak/shared_s3"; }; then
+			rm -rf "$bak"
+			echo "could not snapshot existing dracut ACPI configuration"
+			return 1
+		fi
+		sys_dracut_restore_bak() {
+			local ok=0
+			[ -n "$existing" ] && { rm -f "$existing/bc250-sleep-SSDT-S3.aml" || ok=1; }
+			rm -f "$ACPI_DRACUT_CONF" "$ACPI_DRACUT_DIR/SSDT-S3.aml" || ok=1
+			if [ -f "$bak/conf" ]; then cp -a "$bak/conf" "$ACPI_DRACUT_CONF" || ok=1; fi
+			if [ -f "$bak/old_s3" ]; then install -D -m 644 "$bak/old_s3" "$ACPI_DRACUT_DIR/SSDT-S3.aml" || ok=1; fi
+			if [ -n "$existing" ] && [ -f "$bak/shared_s3" ]; then
+				install -D -m 644 "$bak/shared_s3" "$existing/bc250-sleep-SSDT-S3.aml" || ok=1
+			fi
+			if [ "$ok" = 0 ]; then
+				rm -rf "$bak"
+			else
+				echo "warning: could not fully restore dracut ACPI backup; retained at $bak"
+			fi
+			return $ok
+		}
 		if [ "$1" = add ]; then
-			install -D -m 644 /etc/bc250-sleep/SSDT-S3.aml "$ACPI_DRACUT_DIR/SSDT-S3.aml"
-			printf '# bc250-sleep: the S3 table in the early initramfs\nacpi_override="yes"\nacpi_table_dir="%s"\n' "$ACPI_DRACUT_DIR" > "$ACPI_DRACUT_CONF"
+			if [ -n "$existing" ]; then
+				if ! install -D -m 644 "$ACPI_SRC" "$existing/bc250-sleep-SSDT-S3.aml"; then
+					sys_dracut_restore_bak || true; echo "could not install S3 table"; return 1
+				fi
+				rm -f "$ACPI_DRACUT_CONF"
+			else
+				if ! install -D -m 644 "$ACPI_SRC" "$ACPI_DRACUT_DIR/SSDT-S3.aml"; then
+					sys_dracut_restore_bak || true; echo "could not install S3 table"; return 1
+				fi
+				printf '# bc250-sleep: the S3 table in the early initramfs\nacpi_override="yes"\nacpi_table_dir="%s"\n' "$ACPI_DRACUT_DIR" > "$ACPI_DRACUT_CONF"
+			fi
 		else
+			[ -z "$existing" ] || rm -f "$existing/bc250-sleep-SSDT-S3.aml"
 			rm -f "$ACPI_DRACUT_CONF" "$ACPI_DRACUT_DIR/SSDT-S3.aml"
 		fi
 		if ! sys_initramfs_update "$1"; then
-			[ "$1" = remove ] || rm -f "$ACPI_DRACUT_CONF" "$ACPI_DRACUT_DIR/SSDT-S3.aml"
+			sys_dracut_restore_bak || true
 			echo "the initramfs could not be built (dracut): nothing changed"
 			return 1
 		fi
+		rm -rf "$bak"
 		;;
 	*)
 		echo "no initramfs generator bc250-sleep knows: the S3 table (/etc/bc250-sleep/SSDT-S3.aml) has to reach the kernel by hand (an early initramfs with kernel/firmware/acpi/SSDT-S3.aml)"

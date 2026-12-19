@@ -363,6 +363,29 @@ driver_kept() {
 	esac
 	return 1
 }
+# Coordinate with systemd when it holds /dev/watchdog (e.g. RuntimeWatchdogUSec=30s on Bazzite).
+PRIOR_WD_USEC=""
+watchdog_raise() {
+	local cur
+	[ -e "${BC250_WATCHDOG_DEV:-/dev/watchdog}" ] && command -v busctl > /dev/null 2>&1 || return 0
+	cur=$(busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+		org.freedesktop.systemd1.Manager RuntimeWatchdogUSec 2> /dev/null | awk '{print $2}')
+	case "$cur" in '' | *[!0-9]*) return 0 ;; esac
+	if [ "$cur" -gt 0 ] && [ "$cur" -lt 240000000 ]; then
+		if busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+			org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t 240000000 2>> "$LOG"; then
+			PRIOR_WD_USEC=$cur
+			log "raised systemd RuntimeWatchdogUSec $cur -> 240000000"
+		fi
+	fi
+}
+watchdog_restore() {
+	[ -n "$PRIOR_WD_USEC" ] || return 0
+	busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+		org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t "$PRIOR_WD_USEC" 2>> "$LOG" ||
+		log "failed to restore RuntimeWatchdogUSec=$PRIOR_WD_USEC"
+	PRIOR_WD_USEC=""
+}
 # Services that redo after a wake-up what the sleep undid (BC250_RESTART_UNITS), when they are enabled.
 restart_units() {
 	local u
@@ -426,7 +449,7 @@ hibernate_sleep() {
 	t1=$(date +%s)
 	log "hibernating after $((t1 - t0)) s of preparation, $(awk '/^Cached:|^AnonPages|^Shmem:/ { printf "%s %d MiB ", $1, $2 / 1024 }' /proc/meminfo)"
 	sync
-	/usr/lib/systemd/systemd-sleep hibernate >> "$LOG" 2>&1
+	SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=0 /usr/lib/systemd/systemd-sleep hibernate >> "$LOG" 2>&1
 	rc=$?
 	[ -z "$size" ] || echo "$size" > /sys/power/image_size 2> /dev/null
 
@@ -484,6 +507,7 @@ driver_kept && KEEP=1
 log "== sleep requested ($([ "$KEEP" = 1 ] && echo 'the driver stays on the card' || echo 'the old way')), threads $(cat /sys/devices/system/cpu/online)"
 T0=$(date +%s)
 STOPPED=""
+STOPPED_KEEP=""
 USER_STOPPED=""
 if [ "$KEEP" = 0 ]; then
 	# Read as the user: the file lies in the user's home, where a link could point anywhere.
@@ -536,10 +560,22 @@ if [ "$KEEP" = 0 ]; then
 		bring_back
 		exit 1
 	fi
+else
+	# Under KEEP=1, cyan-skillfish-governor-smu's gpu_metrics bind mount turns stale across S3
+	# and fails umount/move_mount if restarted after wake. Stop it before S3 and start it after
+	# disk_fix, before kick and BC250_RESTART_UNITS.
+	if systemctl is-active -q cyan-skillfish-governor-smu.service 2> /dev/null; then
+		if ! systemctl stop cyan-skillfish-governor-smu.service 2>> "$LOG" ||
+			systemctl is-active -q cyan-skillfish-governor-smu.service 2> /dev/null; then
+			no_sleep "could not stop cyan-skillfish-governor-smu.service before S3"
+		fi
+		STOPPED_KEEP="cyan-skillfish-governor-smu.service"
+	fi
 fi
 
 # 4. What may wake the board.
 usb_wake
+watchdog_raise
 
 # 5. Devices resumed one by one, and the HPET not used as a clock (it reads all ones after a sleep here).
 PM_ASYNC=$(cat /sys/power/pm_async)
@@ -588,8 +624,12 @@ log "awake: rc=$RC, asleep for $(($(date +%s) - T1)) s; $(dmesg | grep 'bc250_pm
 # The module started the southbridge's watchdog on the way back, against a wake-up that hangs after the
 # kernel is back: it is stopped now that the system is.
 python3 "$DIR/wdt.py" stop >> "$LOG" 2>&1 || log "the watchdog was not stopped"
+watchdog_restore
 
 if [ "$KEEP" = 1 ]; then
+	if [ -n "$STOPPED_KEEP" ]; then
+		systemctl start $STOPPED_KEEP 2>> "$LOG" && sleep 1
+	fi
 	kick
 	restart_units
 	driver_check

@@ -111,7 +111,7 @@ Settings go into `/etc/bc250-sleep/config` (installed from `config.example` once
 | kernel parameters | `/etc/default/grub.d/bc250-*.cfg` | `rpm-ostree kargs` | `/etc/limine-entry-tool.d/bc250-sleep-*.conf` with Limine, `/etc/default/grub` with GRUB |
 | kept over updates | `/etc/atomic-update.conf.d/bc250-sleep.conf` | `/etc` is kept | nothing to do |
 
-SteamOS is what it is tested on; on Bazzite and CachyOS the build of the modules and the boot changes are
+SteamOS and Bazzite (kernel 7.3.6 / systemd 262) are tested; on CachyOS the build of the modules and the boot changes are
 checked, a sleep there is not yet. Other systems: whatever compiler and build files are installed are used,
 and the S3 table and the kernel parameters are left to you (`bc250-update check` says what is missing).
 On a system with SELinux (Bazzite) the scripts and modules get the labels systemd and the kernel need.

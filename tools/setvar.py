@@ -12,7 +12,10 @@ import os
 import subprocess
 import sys
 
-PATH = '/sys/firmware/efi/efivars/AmdSetup-3a997502-647a-4c82-998e-52ef9486a247'
+PATH = os.environ.get(
+    'BC250_AMDSETUP_PATH',
+    '/sys/firmware/efi/efivars/AmdSetup-3a997502-647a-4c82-998e-52ef9486a247',
+)
 NAMES = {
     0x268: 'XHCI0 controller enable (1 on, 0 off, 0xf auto)',
     0x26e: 'XHCI1 controller enable (1 on, 0 off, 0xf auto)',
@@ -42,14 +45,32 @@ for off, val in changes:
     print('setvar: 0x%03x: 0x%02x -> 0x%02x  %s' % (off, data[off], val, NAMES.get(off, '')))
     data[off] = val
 
+def is_immutable(path):
+    r = subprocess.run(['lsattr', '-d', path], text=True, capture_output=True, check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        return False
+    return 'i' in r.stdout.strip().split()[0]
+
+
 # The kernel marks firmware variables immutable; one write call must carry the whole variable.
-subprocess.run(['chattr', '-i', PATH], check=False)
-fd = os.open(PATH, os.O_WRONLY)
+was_immutable = is_immutable(PATH)
+if was_immutable:
+    if subprocess.run(['chattr', '-i', PATH], check=False).returncode != 0:
+        sys.exit('setvar: chattr -i failed')
+fd = None
+restore_ok = True
 try:
+    fd = os.open(PATH, os.O_WRONLY)
     os.write(fd, bytes(attrs) + bytes(data))
 finally:
-    os.close(fd)
+    if fd is not None:
+        os.close(fd)
+    if was_immutable:
+        if subprocess.run(['chattr', '+i', PATH], check=False).returncode != 0 or not is_immutable(PATH):
+            restore_ok = False
 after = open(PATH, 'rb').read()[4:]
 ok = all(after[off] == val for off, val in changes) and len(after) == len(data)
 print('setvar: written and read back: %s' % ('ok' if ok else 'MISMATCH'))
-sys.exit(0 if ok else 1)
+if not restore_ok:
+    print('setvar: ERROR: failed to restore chattr +i on %s' % PATH, file=sys.stderr)
+sys.exit(0 if (ok and restore_ok) else 1)
