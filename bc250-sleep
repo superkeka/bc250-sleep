@@ -107,7 +107,19 @@ mode() {
 }
 
 load_module() {
-	grep -q '^bc250_pm ' /proc/modules && return 0
+	if grep -q '^bc250_pm ' /proc/modules; then
+		local p_fch p_gpe p_rwdt want_rwdt=1
+		p_fch=$(cat "$PARAM/fch" 2> /dev/null || echo "")
+		p_gpe=$(cat "$PARAM/gpe" 2> /dev/null || echo "")
+		p_rwdt=$(cat "$PARAM/rwdt" 2> /dev/null || echo "")
+		if [ -e "${BC250_WATCHDOG_DEV:-/dev/watchdog}" ] && [ "$p_rwdt" != 240 ]; then
+			want_rwdt=0
+		fi
+		if { [ "$p_fch" = Y ] || [ "$p_fch" = 1 ]; } && [ "$p_gpe" = 11 ] && [ "$want_rwdt" = 1 ]; then
+			return 0
+		fi
+		rmmod bc250_pm 2>> "$LOG" || { log "bc250_pm loaded with unexpected parameters (fch='$p_fch', gpe='$p_gpe', rwdt='$p_rwdt') and could not unload"; return 1; }
+	fi
 	# shellcheck disable=SC2086
 	insmod "$DIR/src/bc250_pm.ko" $MODULE_ARGS 2>> "$LOG" && return 0
 	# A kernel update leaves a module built for the old kernel behind. Built here with what is installed;
@@ -174,9 +186,13 @@ boot_check() {
 	elif [ -e "$RUN/bios-written" ]; then
 		why="$why; the BIOS option for S3 was written in this boot (counts from the next reboot)"
 	elif ! { echo "$out" | grep -q '0x6f6 = 0x01' && echo "$out" | grep -q '0x6f7 = 0xb2' && echo "$out" | grep -q '0x6f8 = 0x02'; }; then
-		python3 "$DIR/setvar.py" 0x6f6=1 0x6f7=0xb2 0x6f8=2 >> "$LOG" 2>&1
-		touch "$RUN/bios-written"
-		why="$why; the BIOS option for S3 was not set (written now, counts from the next reboot)"
+		if ! touch "$RUN/bios-written" 2>> "$LOG"; then
+			why="$why; failed to create $RUN/bios-written before BIOS write (see $LOG)"
+		elif python3 "$DIR/setvar.py" 0x6f6=1 0x6f7=0xb2 0x6f8=2 >> "$LOG" 2>&1; then
+			why="$why; the BIOS option for S3 was not set (written now, counts from the next reboot)"
+		else
+			why="$why; failed to write the BIOS option for S3 (see $LOG)"
+		fi
 	fi
 	if ! load_module; then
 		why="$why; the helper module does not load on $(uname -r)"
@@ -271,12 +287,52 @@ shutdown)
 	;;
 esac
 
+ABORT_RESTORE_KEEP0=0
+ABORT_RESTORE_GOV=0
+ABORT_RESTORE_PM_ASYNC=""
+ABORT_RESTORE_MEM_SLEEP=""
+ABORT_RESTORE_CPUS=""
+ABORT_RESTORE_HIB_MOD=0
+cleanup_on_exit() {
+	trap '' INT TERM HUP
+	local c
+	for c in $ABORT_RESTORE_CPUS; do
+		echo 1 > "/sys/devices/system/cpu/cpu$c/online" 2>> "$LOG" || true
+	done
+	ABORT_RESTORE_CPUS=""
+	if [ -n "$ABORT_RESTORE_MEM_SLEEP" ]; then
+		echo "$ABORT_RESTORE_MEM_SLEEP" > /sys/power/mem_sleep 2>> "$LOG" || true
+		ABORT_RESTORE_MEM_SLEEP=""
+	fi
+	if [ -n "$ABORT_RESTORE_PM_ASYNC" ]; then
+		echo "$ABORT_RESTORE_PM_ASYNC" > /sys/power/pm_async 2>> "$LOG" || true
+		ABORT_RESTORE_PM_ASYNC=""
+	fi
+	if [ "$ABORT_RESTORE_GOV" = 1 ] && [ -n "${STOPPED_KEEP:-}" ]; then
+		systemctl start --no-block "$STOPPED_KEEP" 2>> "$LOG" || true
+		ABORT_RESTORE_GOV=0
+	fi
+	if [ "$ABORT_RESTORE_KEEP0" = 1 ]; then
+		bring_back || true
+		ABORT_RESTORE_KEEP0=0
+	fi
+	if [ "$ABORT_RESTORE_HIB_MOD" = 1 ]; then
+		rmmod bc250_pm 2>> "$LOG" || true
+		load_module || true
+		ABORT_RESTORE_HIB_MOD=0
+	fi
+	watchdog_restore || true
+}
 no_sleep() {
 	log "no sleep: $1"
 	exit 1
 }
 exec 9> "$RUN/lock"
 flock -n 9 || { log "a sleep is already under way"; exit 1; }
+trap cleanup_on_exit EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 # Processes that hold the card open, apart from the init system and the login manager, which hand its
 # device files to the session.
@@ -363,6 +419,92 @@ driver_kept() {
 	esac
 	return 1
 }
+# Coordinate with systemd when it holds /dev/watchdog (e.g. RuntimeWatchdogUSec=30s on Bazzite).
+PRIOR_WD_USEC=""
+watchdog_hw_timeout_ok() {
+	local wd_sys=$1 hw_to
+	[ -r "$wd_sys/timeout" ] || return 1
+	hw_to=$(cat "$wd_sys/timeout" 2> /dev/null || echo 0)
+	case "$hw_to" in '' | *[!0-9]*) return 1 ;; esac
+	[ "$hw_to" -ge 240 ]
+}
+watchdog_raise() {
+	local wd_sys wd_state cur verify hw_to i after_fail
+	wd_sys=${BC250_WATCHDOG_SYSFS:-/sys/class/watchdog/watchdog0}
+	[ -e "${BC250_WATCHDOG_DEV:-/dev/watchdog}" ] || return 0
+	if [ -r "$wd_sys/state" ]; then
+		wd_state=$(cat "$wd_sys/state" 2> /dev/null || true)
+		if [ "$wd_state" = inactive ]; then
+			return 0
+		elif [ "$wd_state" != active ]; then
+			log "watchdog0 unexpected state '$wd_state' ($wd_sys/state)"
+			return 1
+		fi
+	else
+		log "watchdog0 state unreadable ($wd_sys/state)"
+		return 1
+	fi
+	command -v busctl > /dev/null 2>&1 || { log "watchdog active but busctl missing"; return 1; }
+	cur=$(busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+		org.freedesktop.systemd1.Manager RuntimeWatchdogUSec 2> /dev/null | awk '{print $2}')
+	case "$cur" in '' | *[!0-9]*) log "unreadable systemd RuntimeWatchdogUSec: '$cur'"; return 1 ;; esac
+	if [ "$cur" = 0 ] || [ "$cur" = 18446744073709551615 ]; then
+		if watchdog_hw_timeout_ok "$wd_sys"; then
+			return 0
+		fi
+		hw_to=$(cat "$wd_sys/timeout" 2> /dev/null || echo unknown)
+		log "watchdog0 active (${hw_to}s) with RuntimeWatchdogUSec=$cur"
+		return 1
+	fi
+	if [ "${#cur}" -lt 10 ] && [ "$cur" -lt 240000000 ]; then
+		[ -n "$PRIOR_WD_USEC" ] || PRIOR_WD_USEC=$cur
+		if ! busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+			org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t 240000000 2>> "$LOG"; then
+			after_fail=$(busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+				org.freedesktop.systemd1.Manager RuntimeWatchdogUSec 2> /dev/null | awk '{print $2}')
+			[ "$after_fail" = "$cur" ] && [ "$PRIOR_WD_USEC" = "$cur" ] && PRIOR_WD_USEC=""
+			log "failed to raise systemd RuntimeWatchdogUSec from $cur"
+			return 1
+		fi
+		verify=$(busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+			org.freedesktop.systemd1.Manager RuntimeWatchdogUSec 2> /dev/null | awk '{print $2}')
+		case "$verify" in '' | *[!0-9]*) verify=0 ;; esac
+		if [ "$verify" = 18446744073709551615 ] || { [ "${#verify}" -lt 10 ] && [ "$verify" -lt 240000000 ]; }; then
+			log "systemd RuntimeWatchdogUSec readback '$verify' < 240000000"
+			return 1
+		fi
+		for i in 1 2 3 4 5; do
+			watchdog_hw_timeout_ok "$wd_sys" && break
+			sleep 0.2
+		done
+		if ! watchdog_hw_timeout_ok "$wd_sys"; then
+			hw_to=$(cat "$wd_sys/timeout" 2> /dev/null || echo unknown)
+			log "hardware watchdog0 timeout '${hw_to}s' < 240s after raising systemd watchdog"
+			return 1
+		fi
+		log "raised systemd RuntimeWatchdogUSec $cur -> 240000000"
+	elif ! watchdog_hw_timeout_ok "$wd_sys"; then
+		hw_to=$(cat "$wd_sys/timeout" 2> /dev/null || echo unknown)
+		log "hardware watchdog0 timeout '${hw_to}s' < 240s despite systemd RuntimeWatchdogUSec=$cur"
+		return 1
+	fi
+}
+watchdog_restore() {
+	[ -n "$PRIOR_WD_USEC" ] || return 0
+	if busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+		org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t "$PRIOR_WD_USEC" 2>> "$LOG"; then
+		PRIOR_WD_USEC=""
+		return 0
+	fi
+	sleep 0.5
+	if busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+		org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t "$PRIOR_WD_USEC" 2>> "$LOG"; then
+		PRIOR_WD_USEC=""
+		return 0
+	fi
+	log "failed to restore RuntimeWatchdogUSec=$PRIOR_WD_USEC"
+	return 1
+}
 # Services that redo after a wake-up what the sleep undid (BC250_RESTART_UNITS), when they are enabled.
 restart_units() {
 	local u
@@ -391,16 +533,20 @@ hibernate_sleep() {
 	local t0 t1 rc alarm size
 	t0=$(date +%s)
 	log "== hibernation requested, threads $(cat /sys/devices/system/cpu/online), $(awk '/^MemAvailable|^Cached:|^AnonPages/ { printf "%s %d MiB ", $1, $2 / 1024 }' /proc/meminfo)"
+	watchdog_raise || { log "could not raise active watchdog timeout before hibernation"; return 1; }
 	# The picture goes first: the image takes most of a minute to write, with a still frame on the screen.
 	screen_sleep 1 || log "the screen was not switched off"
 	usb_wake
 	# After a start from the image the HPET may read all ones; taken for the clock, it stops the time.
 	echo hpet > /sys/devices/system/clocksource/clocksource0/unbind_clocksource 2> /dev/null
+	ABORT_RESTORE_HIB_MOD=1
 	rmmod bc250_pm 2>> "$LOG"
 	# shellcheck disable=SC2086
 	if ! insmod "$DIR/src/bc250_pm.ko" $HIB_MODULE_ARGS 2>> "$LOG"; then
 		log "the helper module did not load for the hibernation"
+		watchdog_restore
 		load_module
+		ABORT_RESTORE_HIB_MOD=0
 		screen_sleep 0
 		return 1
 	fi
@@ -426,13 +572,16 @@ hibernate_sleep() {
 	t1=$(date +%s)
 	log "hibernating after $((t1 - t0)) s of preparation, $(awk '/^Cached:|^AnonPages|^Shmem:/ { printf "%s %d MiB ", $1, $2 / 1024 }' /proc/meminfo)"
 	sync
-	/usr/lib/systemd/systemd-sleep hibernate >> "$LOG" 2>&1
+	SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=0 /usr/lib/systemd/systemd-sleep hibernate >> "$LOG" 2>&1
 	rc=$?
+	HIB_WD_RC=0
+	watchdog_restore || HIB_WD_RC=1
 	[ -z "$size" ] || echo "$size" > /sys/power/image_size 2> /dev/null
 
 	# ---- back from the image, or never left ----
 	rmmod bc250_pm 2>> "$LOG"
 	load_module || log "the helper module did not load again"
+	ABORT_RESTORE_HIB_MOD=0
 	since_mark | grep -E 'PM: (hibernation|Image)|Freezing|bc250-sleep|page allocation failure|evicting device resources|failed to freeze|Not enough free' | grep -v 'Marking nosave' | cut -c1-160 >> "$LOG"
 	if [ "$rc" != 0 ]; then
 		log "the hibernation did not happen (systemd-sleep returned $rc)"
@@ -470,7 +619,8 @@ if [ "$WANT" = hibernate ]; then
 	elif ! awk 'NR > 1 && $1 !~ /zram/ { found = 1 } END { exit !found }' /proc/swaps; then
 		log "no swap file for the image: taking the S3 sleep"
 	else
-		hibernate_sleep && exit 0
+		HIB_WD_RC=0
+		hibernate_sleep && exit "$HIB_WD_RC"
 		log "taking the S3 sleep instead"
 	fi
 fi
@@ -482,8 +632,10 @@ load_module || no_sleep "the helper module does not load"
 KEEP=0
 driver_kept && KEEP=1
 log "== sleep requested ($([ "$KEEP" = 1 ] && echo 'the driver stays on the card' || echo 'the old way')), threads $(cat /sys/devices/system/cpu/online)"
+watchdog_raise || no_sleep "could not raise active watchdog timeout before S3"
 T0=$(date +%s)
 STOPPED=""
+STOPPED_KEEP=""
 USER_STOPPED=""
 if [ "$KEEP" = 0 ]; then
 	# Read as the user: the file lies in the user's home, where a link could point anywhere.
@@ -495,6 +647,7 @@ if [ "$KEEP" = 0 ]; then
 	fi
 
 	# 1. The display session, and with it Steam and any game.
+	ABORT_RESTORE_KEEP0=1
 	systemctl stop $DM 2>> "$LOG"
 	for _ in $(seq 40); do
 		steam_running || break
@@ -522,7 +675,6 @@ fi
 if [ "$KEEP" = 0 ]; then
 	if [ ! -s "$VAR/fw/amdgpu/ip_discovery.bin" ]; then
 		log "no copy of the chip's table: not sleeping"
-		bring_back
 		exit 1
 	fi
 
@@ -533,8 +685,19 @@ if [ "$KEEP" = 0 ]; then
 	[ -e "/sys/bus/pci/devices/$AUDIO/driver" ] && echo "$AUDIO" > "/sys/bus/pci/devices/$AUDIO/driver/unbind" 2>> "$LOG"
 	if ! timeout 60 sh -c "echo $CARD > /sys/bus/pci/drivers/amdgpu/unbind" 2>> "$LOG" || [ -e "/sys/bus/pci/devices/$CARD/driver" ]; then
 		log "the driver did not come off the card: not sleeping"
-		bring_back
 		exit 1
+	fi
+else
+	# Under KEEP=1, cyan-skillfish-governor-smu's gpu_metrics bind mount turns stale across S3
+	# and fails umount/move_mount if restarted after wake. Stop it before S3 and start it after
+	# disk_fix, before kick and BC250_RESTART_UNITS.
+	if systemctl is-active -q cyan-skillfish-governor-smu.service 2> /dev/null; then
+		STOPPED_KEEP="cyan-skillfish-governor-smu.service"
+		ABORT_RESTORE_GOV=1
+		if ! systemctl stop cyan-skillfish-governor-smu.service 2>> "$LOG" ||
+			systemctl is-active -q cyan-skillfish-governor-smu.service 2> /dev/null; then
+			no_sleep "could not stop cyan-skillfish-governor-smu.service before S3"
+		fi
 	fi
 fi
 
@@ -542,13 +705,22 @@ fi
 usb_wake
 
 # 5. Devices resumed one by one, and the HPET not used as a clock (it reads all ones after a sleep here).
-PM_ASYNC=$(cat /sys/power/pm_async)
-echo 0 > /sys/power/pm_async
+PM_ASYNC=$(cat /sys/power/pm_async 2> /dev/null || true)
+if [ -n "$PM_ASYNC" ]; then
+	ABORT_RESTORE_PM_ASYNC=$PM_ASYNC
+	echo 0 > /sys/power/pm_async 2>> "$LOG" || no_sleep "could not write 0 to /sys/power/pm_async"
+fi
 echo hpet > /sys/devices/system/clocksource/clocksource0/unbind_clocksource 2> /dev/null
 
 # 6. The unlocked cores, which the firmware does not start again.
 for c in $SPARE; do
-	[ "$(cat "/sys/devices/system/cpu/cpu$c/online" 2> /dev/null)" = 1 ] && echo 0 > "/sys/devices/system/cpu/cpu$c/online" 2>> "$LOG"
+	if [ "$(cat "/sys/devices/system/cpu/cpu$c/online" 2> /dev/null)" = 1 ]; then
+		ABORT_RESTORE_CPUS="$ABORT_RESTORE_CPUS $c"
+		if ! echo 0 > "/sys/devices/system/cpu/cpu$c/online" 2>> "$LOG" ||
+			[ "$(cat "/sys/devices/system/cpu/cpu$c/online" 2> /dev/null)" != 0 ]; then
+			no_sleep "could not offline cpu$c before S3"
+		fi
+	fi
 done
 
 # For tests: the clock wakes the board.
@@ -564,17 +736,34 @@ cat "$DIR/wdt.py" > /dev/null
 python3 -c 'import fcntl, struct, os, sys' 2> /dev/null
 sync
 MEM_SLEEP=$(sed -n 's/.*\[\(.*\)\].*/\1/p' /sys/power/mem_sleep)
-echo deep > /sys/power/mem_sleep
+ABORT_RESTORE_MEM_SLEEP=$MEM_SLEEP
+echo deep > /sys/power/mem_sleep 2>> "$LOG" || no_sleep "could not select deep in /sys/power/mem_sleep"
 log "entering S3 after $(($(date +%s) - T0)) s of preparation, threads $(cat /sys/devices/system/cpu/online)"
 sync
 T1=$(date +%s)
+# Defer signals across S3 entry/wake until post-wake watchdog stop & sysfs restoration complete.
+trap '' INT TERM HUP
 echo mem > /sys/power/state
 RC=$?
 
 # ---- awake again ----
-echo "$PM_ASYNC" > /sys/power/pm_async
-[ -z "$MEM_SLEEP" ] || echo "$MEM_SLEEP" > /sys/power/mem_sleep
 STATUS=0
+if [ -n "$PM_ASYNC" ]; then
+	if echo "$PM_ASYNC" > /sys/power/pm_async 2>> "$LOG"; then
+		ABORT_RESTORE_PM_ASYNC=""
+	else
+		STATUS=1
+		log "failed to restore /sys/power/pm_async=$PM_ASYNC"
+	fi
+fi
+if [ -n "$MEM_SLEEP" ]; then
+	if echo "$MEM_SLEEP" > /sys/power/mem_sleep 2>> "$LOG"; then
+		ABORT_RESTORE_MEM_SLEEP=""
+	else
+		STATUS=1
+		log "failed to restore /sys/power/mem_sleep=$MEM_SLEEP"
+	fi
+fi
 if [ "$RC" != 0 ]; then
 	STATUS=1
 	# The kernel did not go to sleep: the cores still have their power and come back.
@@ -583,20 +772,38 @@ if [ "$RC" != 0 ]; then
 	done
 	log "the kernel did not enter S3 (rc $RC): cores back, threads $(cat /sys/devices/system/cpu/online)"
 fi
+ABORT_RESTORE_CPUS=""
 disk_fix
 log "awake: rc=$RC, asleep for $(($(date +%s) - T1)) s; $(dmesg | grep 'bc250_pm: southbridge bytes' | tail -1 | sed 's/.*bc250_pm: //' | cut -c1-200)"
 # The module started the southbridge's watchdog on the way back, against a wake-up that hangs after the
 # kernel is back: it is stopped now that the system is.
 python3 "$DIR/wdt.py" stop >> "$LOG" 2>&1 || log "the watchdog was not stopped"
+watchdog_restore || STATUS=1
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 if [ "$KEEP" = 1 ]; then
+	if [ -n "$STOPPED_KEEP" ]; then
+		if ! { systemctl start $STOPPED_KEEP 2>> "$LOG" && sleep 1 &&
+		       systemctl is-active -q "$STOPPED_KEEP" 2> /dev/null; }; then
+			log "could not restart $STOPPED_KEEP after S3"
+			STATUS=1
+		fi
+		ABORT_RESTORE_GOV=0
+	fi
 	kick
 	restart_units
 	driver_check
 	log "done: the driver stayed on the card, session $(systemctl is-active $DM), threads $(cat /sys/devices/system/cpu/online)"
 	exit "$STATUS"
 fi
+trap '' INT TERM HUP
 bring_back
+ABORT_RESTORE_KEEP0=0
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 # SteamOS answers display sessions that keep ending by setting Steam back to its first start: the login is
 # then gone from the registry, and the copy taken before the sleep goes back with Steam stopped.

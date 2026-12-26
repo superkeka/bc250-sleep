@@ -94,11 +94,15 @@ build() {
 # The S3 table, into the boot or out of it. Returns 0 when it changed something, 1 when there was nothing to
 # change, 2 when it failed.
 acpi() {
-	local why
-	if sys_acpi_configured; then
-		[ "$1" = add ] && return 1
+	local why rc=0
+	if [ "$1" = add ]; then
+		sys_acpi_configured && return 1
+		rc=$?
+		[ "$rc" -eq 2 ] && { log "could not inspect ACPI configuration"; return 2; }
 	elif [ "$1" = remove ]; then
-		return 1
+		sys_acpi_files_present && rc=0 || rc=$?
+		[ "$rc" -eq 1 ] && return 1
+		[ "$rc" -eq 2 ] && { log "could not inspect ACPI configuration for removal"; return 2; }
 	fi
 	why=$(sys_acpi "$1") || { log "the S3 table could not be ${1}ed: $why"; return 2; }
 	[ -z "$why" ] || log "$why"

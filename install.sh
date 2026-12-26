@@ -31,14 +31,20 @@ unload() {
 }
 
 if [ "${1:-}" = --uninstall ]; then
-	systemctl disable bc250-sleep-boot.service bc250-sleep-update.service 2> /dev/null || true
-	if [ -x "$DIR/bc250-update" ]; then
-		"$DIR/bc250-update" acpi remove || echo "the S3 table could not be taken out of the ACPI archive"
+	if [ -x "$DIR/bc250-update" ] && ! "$DIR/bc250-update" acpi remove; then
+		echo "error: the S3 table could not be taken out of the boot; keeping bc250-sleep installed so Sleep stays protected" >&2
+		exit 1
 	fi
+	systemctl disable bc250-sleep-boot.service bc250-sleep-update.service 2> /dev/null || true
 	rm -f "$UNIT" "$UPDATE_UNIT" "$DROPIN" "$POWEROFF_DROPIN" "$KEEP"
-	[ ! -x "$DIR/nvme-param.sh" ] || "$DIR/nvme-param.sh" remove > /dev/null || echo "nvme.poll_queues=1 could not be removed"
+	if [ -x "$DIR/nvme-param.sh" ] && ! "$DIR/nvme-param.sh" remove > /dev/null; then
+		echo "note: nvme.poll_queues=1 could not be removed" >&2
+	fi
 	unload
 	systemctl daemon-reload
+	if grep -q deep /sys/power/mem_sleep 2> /dev/null; then
+		echo "note: reboot before using Sleep, because the S3 table stays active in this boot without bc250-sleep"
+	fi
 	echo "removed. Left in place, to take out by hand if wanted:"
 	echo "  $DIR (with your config) and $VAR (the log)"
 	echo "  the BIOS option CPU DC BTC (BIOS setup, or: sudo python3 $DIR/setvar.py 0x6f6=0xf 0x6f7=0 0x6f8=0)"

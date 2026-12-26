@@ -12,7 +12,10 @@ import os
 import subprocess
 import sys
 
-PATH = '/sys/firmware/efi/efivars/AmdSetup-3a997502-647a-4c82-998e-52ef9486a247'
+PATH = os.environ.get(
+    'BC250_AMDSETUP_PATH',
+    '/sys/firmware/efi/efivars/AmdSetup-3a997502-647a-4c82-998e-52ef9486a247',
+)
 NAMES = {
     0x268: 'XHCI0 controller enable (1 on, 0 off, 0xf auto)',
     0x26e: 'XHCI1 controller enable (1 on, 0 off, 0xf auto)',
@@ -42,14 +45,47 @@ for off, val in changes:
     print('setvar: 0x%03x: 0x%02x -> 0x%02x  %s' % (off, data[off], val, NAMES.get(off, '')))
     data[off] = val
 
+def is_immutable(path, strict=False):
+    r = subprocess.run(['lsattr', '-d', path], text=True, capture_output=True, check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        if strict:
+            raise RuntimeError('lsattr failed on %s' % path)
+        return False
+    return 'i' in r.stdout.strip().split()[0]
+
+
 # The kernel marks firmware variables immutable; one write call must carry the whole variable.
-subprocess.run(['chattr', '-i', PATH], check=False)
-fd = os.open(PATH, os.O_WRONLY)
 try:
-    os.write(fd, bytes(attrs) + bytes(data))
+    was_immutable = is_immutable(PATH, strict=True)
+except RuntimeError as e:
+    sys.exit('setvar: %s' % e)
+
+restore_ok = True
+did_clear = False
+try:
+    if was_immutable:
+        if subprocess.run(['chattr', '-i', PATH], check=False).returncode != 0:
+            sys.exit('setvar: chattr -i failed')
+        did_clear = True
+    fd = None
+    try:
+        fd = os.open(PATH, os.O_WRONLY)
+        written = os.write(fd, bytes(attrs) + bytes(data))
+        if written != len(attrs) + len(data):
+            raise OSError('short write (%d of %d bytes)' % (written, len(attrs) + len(data)))
+    finally:
+        if fd is not None:
+            os.close(fd)
 finally:
-    os.close(fd)
+    if did_clear:
+        try:
+            if subprocess.run(['chattr', '+i', PATH], check=False).returncode != 0 or not is_immutable(PATH):
+                restore_ok = False
+        except Exception:
+            restore_ok = False
 after = open(PATH, 'rb').read()[4:]
 ok = all(after[off] == val for off, val in changes) and len(after) == len(data)
 print('setvar: written and read back: %s' % ('ok' if ok else 'MISMATCH'))
-sys.exit(0 if ok else 1)
+if not restore_ok:
+    print('setvar: ERROR: failed to restore chattr +i on %s' % PATH, file=sys.stderr)
+sys.exit(0 if (ok and restore_ok) else 1)
