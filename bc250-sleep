@@ -75,8 +75,8 @@ fi
 MODULE_ARGS="fch=1 gpe=11"
 # The watchdog is stopped through /dev/watchdog (the kernel's sp5100_tco driver): without that, none.
 [ -e /dev/watchdog ] && MODULE_ARGS="$MODULE_ARGS rwdt=240"
-# For a hibernation the module does one thing: it enables the wake event the southbridge raises for USB.
-HIB_MODULE_ARGS="gpe=11"
+# For a hibernation: the wake event the southbridge raises for USB, and a power-off that does not need the SMU.
+HIB_MODULE_ARGS="gpe=11 smuoff=1"
 REG=$HOMEDIR/.steam/registry.vdf
 REGSAVE=$VAR/registry.vdf
 PARAM=/sys/module/bc250_pm/parameters

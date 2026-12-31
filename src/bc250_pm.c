@@ -20,6 +20,10 @@
  *   rwdt=N       start the southbridge's watchdog for N seconds as soon as the kernel is back from S3: a
  *                wake-up that hangs later, in a device or in user space, ends in a reset by itself. Whoever
  *                comes back alive stops it through /dev/watchdog (tools/wdt.py stop).
+ *   smuoff=1     for a hibernation: ask the SMU a test question right before the sleep command. The firmware
+ *                leaves the power-off to the SMU, and once the other threads were offline for the image it was
+ *                found silent: the board then stays on at about 100 W. An answer changes nothing; without one
+ *                the southbridge is told to power off directly. BIOS P3.00 only.
  *
  * At run time (root only):
  *   kick         writing anything reads the display clock dividers of the graphics card (DENTIST_DISPCLK_CNTL)
@@ -29,11 +33,13 @@
  *                card again: 2 makes it read the chip's table of blocks from a file (see bc250-sleep)
  */
 #include <linux/acpi.h>
+#include <linux/delay.h>
 #include <linux/dmi.h>
 #include <linux/io.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/reboot.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 
@@ -46,6 +52,9 @@ MODULE_PARM_DESC(gpe, "general purpose event to enable as a wake source (11 for 
 static unsigned int rwdt;
 module_param(rwdt, uint, 0444);
 MODULE_PARM_DESC(rwdt, "seconds of the southbridge watchdog started on the way back from S3 (0: none)");
+static bool smuoff;
+module_param(smuoff, bool, 0444);
+MODULE_PARM_DESC(smuoff, "power off for a hibernation without the SMU when it does not answer (BIOS P3.00)");
 
 /* The southbridge's power-management registers, behind an index and a data port. */
 #define PM_INDEX_PORT 0xcd6
@@ -186,6 +195,110 @@ static const struct kernel_param_ops discovery_ops = { .set = discovery_set, .ge
 module_param_cb(discovery, &discovery_ops, NULL, 0600);
 MODULE_PARM_DESC(discovery, "set amdgpu's option \"discovery\" before its driver is bound again");
 
+/* The SMU's mailbox of the firmware, behind the root complex's index and data registers. */
+#define SMU_MSG 0x3b10528
+#define SMU_RSP 0x3b10564
+#define SMU_ARG 0x3b10998
+#define SMU_TEST 1	/* answers with the argument + 1 */
+static struct pci_bus *root_bus;
+
+static u32 smn_read(u32 reg)
+{
+	u32 val = ~0U;
+
+	if (!pci_bus_write_config_dword(root_bus, 0, 0xb8, reg))
+		pci_bus_read_config_dword(root_bus, 0, 0xbc, &val);
+	return val;
+}
+
+static int smn_write(u32 reg, u32 val)
+{
+	return pci_bus_write_config_dword(root_bus, 0, 0xb8, reg) ?: pci_bus_write_config_dword(root_bus, 0, 0xbc, val);
+}
+
+/* Only a mailbox that took the question, can be read and stays empty for 0.3 s counts as silent. */
+static bool smu_silent(void)
+{
+	int i;
+
+	if (smn_write(SMU_RSP, 0) || smn_write(SMU_ARG, 0x250) || smn_write(SMU_MSG, SMU_TEST))
+		return false;
+	for (i = 0; i < 3000; i++) {
+		if (smn_read(SMU_RSP))
+			return false;
+		udelay(100);
+	}
+	return true;
+}
+
+/* The southbridge's SMI registers, and its power-management registers from 0x100. */
+#define FCH_REGS 0xfed80200UL
+#define SMI_CONTROL4 0xb0		/* bits 3:2: what the sleep command raises */
+#define FCH_PM_SLP_RETRY 0x10b
+#define FCH_PM_RST_CTRL1 0x1be
+#define FCH_PM_SLPTYPE_EN BIT(5)	/* the sleep command counts */
+#define FCH_PM_S4_CTRL 0x1ee
+#define FCH_PM_USB_ENABLE 0x1ef
+#define FCH_PM_USB3_COMPANIONS (BIT(4) | BIT(5))	/* on for S4 and S5, AMD BKDG 48751, 2.15.2.15 */
+#define SLP_EN BIT(13)
+#define RESET_PORT 0xcf9
+static void __iomem *fch_regs;
+static unsigned long pm1_port;
+static struct pci_dev *xhci;	/* 00:10.0, the blue USB 3.0 ports */
+
+/*
+ * What the firmware's handler of the sleep command does, without its message to the SMU. Every register
+ * written here loses its value with the power. A board that is still on after three seconds is reset: the
+ * image is complete and the next start resumes it.
+ */
+static void power_off_directly(u32 pm1a)
+{
+	u16 pme;
+
+	/* A wake signal left pending from before hides every later one (BKDG 48751, 2.15.2.14); then its event. */
+	if (xhci && xhci->pm_cap &&
+	    !pci_bus_read_config_word(xhci->bus, xhci->devfn, xhci->pm_cap + PCI_PM_CTRL, &pme) &&
+	    pme != 0xffff && (pme & PCI_PM_CTRL_PME_STATUS))
+		pci_bus_write_config_word(xhci->bus, xhci->devfn, xhci->pm_cap + PCI_PM_CTRL, pme);
+	if (gpe >= 0 && gpe < 32 && gpe0_port)
+		outl(BIT(gpe), gpe0_port);
+	writeb(readb(fch_regs + FCH_PM_S4_CTRL) | 3, fch_regs + FCH_PM_S4_CTRL);
+	writeb(readb(fch_regs + FCH_PM_USB_ENABLE) | FCH_PM_USB3_COMPANIONS, fch_regs + FCH_PM_USB_ENABLE);
+	writeb(readb(fch_regs + FCH_PM_RST_CTRL1) | FCH_PM_SLPTYPE_EN, fch_regs + FCH_PM_RST_CTRL1);
+	writeb((readb(fch_regs + FCH_PM_SLP_RETRY) & ~3) | 1, fch_regs + FCH_PM_SLP_RETRY);
+	writel(readl(fch_regs + SMI_CONTROL4) & ~0xcU, fch_regs + SMI_CONTROL4);
+	readl(fch_regs + SMI_CONTROL4);
+	wbinvd();
+	outw(pm1a & ~SLP_EN, pm1_port);
+	outw(pm1a | SLP_EN, pm1_port);
+	mdelay(3000);
+	outb(0x0a, RESET_PORT);
+	udelay(50);
+	outb(0x0e, RESET_PORT);
+	mdelay(3000);
+	emergency_restart();
+}
+
+static void smuoff_init(void)
+{
+	if (!dmi_match(DMI_BIOS_VERSION, "P3.00") ||
+	    acpi_gbl_FADT.xpm1a_control_block.space_id != ACPI_ADR_SPACE_SYSTEM_IO)
+		goto off;
+	root_bus = pci_find_bus(0, 0);
+	pm1_port = acpi_gbl_FADT.xpm1a_control_block.address;
+	fch_regs = ioremap(FCH_REGS, 0x200);
+	if (!root_bus || !pm1_port || !fch_regs || readl(fch_regs + SMI_CONTROL4) == ~0U)
+		goto off;
+	xhci = pci_get_domain_bus_and_slot(0, 0, PCI_DEVFN(0x10, 0));
+	return;
+off:
+	pr_warn("bc250_pm: smuoff is not for this BIOS or its registers do not read: off\n");
+	if (fch_regs)
+		iounmap(fch_regs);
+	fch_regs = NULL;
+	smuoff = false;
+}
+
 /* Called by the kernel right before its PM1 write, with interrupts off and the caches flushed. */
 static int bc250_pm_prepare_sleep(u8 state, u32 pm1a, u32 pm1b)
 {
@@ -200,6 +313,8 @@ static int bc250_pm_prepare_sleep(u8 state, u32 pm1a, u32 pm1b)
 	}
 	if (state == ACPI_STATE_S3)
 		s3_entered = true;
+	if (state == ACPI_STATE_S4 && smuoff && smu_silent())
+		power_off_directly(pm1a);
 	return 0;
 }
 
@@ -309,10 +424,13 @@ static int __init bc250_pm_init(void)
 		wdt_regs = ioremap(WDT_REGS, 8);
 	if (fch)
 		smi_b0 = ioremap(FCH_SMI_B0, 1);
+	if (smuoff)
+		smuoff_init();
 	register_syscore(&bc250_pm_syscore);
 	register_pm_notifier(&bc250_pm_nb);
 	set_prepare_sleep(bc250_pm_prepare_sleep);
-	pr_info("bc250_pm: loaded: fch=%d gpe=%d rwdt=%u; gpe0 port 0x%lx\n", fch, gpe, rwdt, gpe0_port);
+	pr_info("bc250_pm: loaded: fch=%d gpe=%d rwdt=%u smuoff=%d; gpe0 port 0x%lx\n", fch, gpe, rwdt, smuoff,
+		gpe0_port);
 	return 0;
 }
 
@@ -321,6 +439,9 @@ static void __exit bc250_pm_exit(void)
 	set_prepare_sleep(NULL);
 	unregister_pm_notifier(&bc250_pm_nb);
 	unregister_syscore(&bc250_pm_syscore);
+	pci_dev_put(xhci);
+	if (fch_regs)
+		iounmap(fch_regs);
 	if (wdt_regs)
 		iounmap(wdt_regs);
 	if (smi_b0)

@@ -22,6 +22,11 @@ back. Each step below adds one missing piece.
   its queue maps for the threads that are left. It has to be a kernel parameter: the driver sets up its
   queue maps when it finds the disk, and a polled queue added later with a reset of the controller does not
   get one.
+- **The SMU** (`smuoff=1`, hibernation only). On BIOS P3.00 the handler of the sleep command sends the SMU
+  message 0x0c and halts: the SMU does the power-off. It can stop answering once the other threads are taken
+  offline for the image, and the board then stays on at about 100 W; a reset still resumes the image. The
+  module asks the SMU a test question right before the sleep command. If it answers, the firmware goes on as
+  before. If not, the module sets the southbridge up as the handler does and gives it the sleep command.
 - **The GPU driver** (`gfxcsb`). On an APU SteamOS's amdgpu submits the gfx block's clear state only once.
   On this board the block loses power in S3, so after the wake-up the ring test fails. The module clears the
   driver's "submitted" flag before every sleep; the offset of the flag is read out of the driver's code for
