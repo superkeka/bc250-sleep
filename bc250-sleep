@@ -347,6 +347,24 @@ usb_wake() {
 		echo enabled > "$w" 2> /dev/null
 	done
 }
+# The firmware files of the USB network adapters' drivers, for the helper module to hold in memory: their
+# drivers start again while the image is written, and a file that has to be read then stops the power-off.
+usb_net_firmware() {
+	local n d m x f s
+	for n in /sys/class/net/*/device; do
+		d=$(readlink -f "$n")
+		case "$d" in */usb[0-9]*) ;; *) continue ;; esac
+		[ -e "$d/driver/module" ] || continue
+		m=$(basename "$(readlink -f "$d/driver/module")")
+		for x in "$m" $(modinfo -F depends "$m" 2> /dev/null | tr ',' ' '); do
+			modinfo -F firmware "$x" 2> /dev/null
+		done
+	done | sort -u | while read -r f; do
+		for s in "" .xz .zst; do
+			[ -e "/usr/lib/firmware/$f$s" ] && { echo "$f"; break; }
+		done
+	done | head -32 | paste -sd, -
+}
 # The compositor's own switch for the screen: 1 turns the output off, 0 on again.
 screen_sleep() {
 	local env=/run/user/$USER_ID/gamescope-environment
@@ -388,7 +406,8 @@ driver_check() {
 # sleep). The image is written by systemd's own helper, which also leaves the note for the next start
 # about where the image is.
 hibernate_sleep() {
-	local t0 t1 rc alarm size
+	local t0 t1 rc alarm size fw
+	fw=$(usb_net_firmware)
 	t0=$(date +%s)
 	log "== hibernation requested, threads $(cat /sys/devices/system/cpu/online), $(awk '/^MemAvailable|^Cached:|^AnonPages/ { printf "%s %d MiB ", $1, $2 / 1024 }' /proc/meminfo)"
 	# The picture goes first: the image takes most of a minute to write, with a still frame on the screen.
@@ -398,7 +417,7 @@ hibernate_sleep() {
 	echo hpet > /sys/devices/system/clocksource/clocksource0/unbind_clocksource 2> /dev/null
 	rmmod bc250_pm 2>> "$LOG"
 	# shellcheck disable=SC2086
-	if ! insmod "$DIR/src/bc250_pm.ko" $HIB_MODULE_ARGS 2>> "$LOG"; then
+	if ! insmod "$DIR/src/bc250_pm.ko" $HIB_MODULE_ARGS ${fw:+"fw=$fw"} 2>> "$LOG"; then
 		log "the helper module did not load for the hibernation"
 		load_module
 		screen_sleep 0

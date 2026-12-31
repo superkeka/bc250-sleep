@@ -13,6 +13,9 @@
  *                ACPI event line, then raise interrupts that arrive nowhere) and changes a few more
  *                power-management bytes (0x50 among them holds the HPET's switches). All of them are saved
  *                on the way into the sleep and written back first thing on the way out.
+ *   fw=A,B       hold these firmware files in memory. A USB Wi-Fi driver that starts again after the image is
+ *                made asks for its firmware while the workers of the file system are frozen, and the power-off
+ *                waits for that driver without end. A file somebody holds is not read again.
  *   gpe=N        enable general purpose event N as a wake source in the last step before S3, S4 or S5. The
  *                firmware's tables name event 0x18 for USB wake-ups, while the southbridge raises 0x0b for
  *                them, which the kernel therefore never enables. With the module loaded, a USB device can
@@ -30,6 +33,7 @@
  */
 #include <linux/acpi.h>
 #include <linux/dmi.h>
+#include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
@@ -40,6 +44,11 @@
 static bool fch;
 module_param(fch, bool, 0444);
 MODULE_PARM_DESC(fch, "put the southbridge back as it was before the sleep");
+#define MAX_FW 32
+static char *fw[MAX_FW];
+static int fw_count;
+module_param_array(fw, charp, &fw_count, 0444);
+MODULE_PARM_DESC(fw, "firmware files to hold in memory, named as in /lib/firmware without .xz or .zst");
 static int gpe = -1;
 module_param(gpe, int, 0444);
 MODULE_PARM_DESC(gpe, "general purpose event to enable as a wake source (11 for USB on the BC-250)");
@@ -140,6 +149,41 @@ out:
 static const struct kernel_param_ops kick_ops = { .set = kick_set };
 module_param_cb(kick, &kick_ops, NULL, 0200);
 MODULE_PARM_DESC(kick, "write to rewrite the display clock dividers with their own value");
+
+/* The firmware files held in memory, on behalf of a device of our own. */
+static const struct firmware *fw_held[MAX_FW];
+static struct device *fw_dev;
+
+static void fw_hold(void)
+{
+	int i, ret;
+
+	if (!fw_count)
+		return;
+	fw_dev = root_device_register("bc250_pm");
+	if (IS_ERR(fw_dev)) {
+		pr_warn("bc250_pm: no device to hold firmware with: %ld\n", PTR_ERR(fw_dev));
+		fw_dev = NULL;
+		return;
+	}
+	for (i = 0; i < fw_count; i++) {
+		ret = request_firmware_direct(&fw_held[i], fw[i], fw_dev);
+		if (ret)
+			pr_warn("bc250_pm: firmware %s: %d\n", fw[i], ret);
+		else
+			pr_info("bc250_pm: firmware %s held in memory\n", fw[i]);
+	}
+}
+
+static void fw_drop(void)
+{
+	int i;
+
+	for (i = 0; i < fw_count; i++)
+		release_firmware(fw_held[i]);
+	if (fw_dev)
+		root_device_unregister(fw_dev);
+}
 
 /* Symbols the kernel does not export, found through a probe placed and taken away at once. */
 static unsigned long lookup(const char *name)
@@ -305,6 +349,7 @@ static int __init bc250_pm_init(void)
 	set_prepare_sleep = (void *)lookup("acpi_os_set_prepare_sleep");
 	if (!set_prepare_sleep)
 		return -ENOENT;
+	fw_hold();
 	if (rwdt)
 		wdt_regs = ioremap(WDT_REGS, 8);
 	if (fch)
@@ -325,6 +370,7 @@ static void __exit bc250_pm_exit(void)
 		iounmap(wdt_regs);
 	if (smi_b0)
 		iounmap(smi_b0);
+	fw_drop();
 }
 
 module_init(bc250_pm_init);

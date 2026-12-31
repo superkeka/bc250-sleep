@@ -29,6 +29,13 @@ back. Each step below adds one missing piece.
   and submits the clear state on every start, so there the module is not needed. CachyOS's deckify kernel
   carries SteamOS's flag, so there it is. If the code is neither,
   the old way is taken: the display session is closed and the driver comes off the card for the sleep.
+- **USB network adapters** (`fw=...`, hibernation only). After the image is made their driver starts again
+  and asks for its firmware. On btrfs the workers that read it are frozen by then: unless the file is still
+  cached, the power-off waits for the driver without end, at about 100 W and with the image complete. The
+  module holds the file in memory, so the kernel does not read it again. `bc250-sleep` finds the files by
+  itself. By hand: `modinfo -F firmware` on the driver and on each name `modinfo -F depends <driver>` prints, then
+  `sudo rmmod bc250_pm; sudo insmod /etc/bc250-sleep/src/bc250_pm.ko gpe=11 fw=rtw88/rtw8822b_fw.bin` with
+  the names of your adapter; `sudo dmesg | grep 'held in memory'` shows what it holds.
 - **The display clock** (`kick`). The first change of the display clock dividers after a sleep is not applied
   (a 4K picture stays flat green) unless the register is written once with its own value.
 - **A watchdog** (`rwdt=240`) runs from the kernel's return until the script stops it, so a wake-up that
