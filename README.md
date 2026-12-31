@@ -23,7 +23,8 @@ sleeps in S3 too: a hibernation started from there hung in testing. What cannot 
 replaced: the hibernation by S3, and S3 by no sleep at all. A sleep that cannot work is never entered.
 
 Wake-up: any USB device that can wake (gamepads, the Steam Controller's dongle, keyboards) in a blue USB 3.0
-port. Bluetooth gamepads cannot wake the board.
+port. A Bluetooth gamepad or mouse can wake it from the hibernation when the Bluetooth adapter is in one of
+those ports; tested with a TP-Link UB500 (Realtek RTL8761B), an Xbox gamepad and an MX Master 3S.
 
 ## Power off
 

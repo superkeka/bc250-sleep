@@ -14,6 +14,12 @@ back. Each step below adds one missing piece.
 - **USB wake-ups** (`gpe=11`). The firmware's tables name event 0x18 for USB, while the southbridge raises
   0x0b, which the kernel therefore never enables. It is enabled for an ordinary shutdown too, so a USB
   device can power the board on.
+- **Bluetooth wake-ups** (`btwake=1`, hibernation only). Before the image is made the kernel suspends the USB
+  bus with wake-up off. Realtek adapters drop their firmware then, and nothing loads it again before the
+  power-off, so the gamepad has nobody to talk to. The module switches wake-up on in the adapter first, as the
+  kernel does for S3. `sudo dmesg | grep 'may wake the board'` shows the adapters it did that for; 0 at the
+  end of the line means it worked. The gamepad has to be paired, and `bluetoothctl info <address>` has to say
+  `WakeAllowed: yes`.
 - **The HPET** is not used as a clock source around a sleep: after one it can read all ones and stop the time.
 - **Unlocked cores** (`BC250_SPARE_CPUS`). The BC-250's APU has eight cores, of which the firmware enables
   six; a separate modification (the "8-core unlock", not part of this package) unmasks the other two from

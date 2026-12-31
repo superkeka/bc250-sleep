@@ -17,6 +17,9 @@
  *                firmware's tables name event 0x18 for USB wake-ups, while the southbridge raises 0x0b for
  *                them, which the kernel therefore never enables. With the module loaded, a USB device can
  *                therefore also power the board on after an ordinary shutdown (S5).
+ *   btwake=1     for a hibernation: tell USB Bluetooth adapters that they may wake the board. The kernel does
+ *                that for S3 but not before it makes the image, and Realtek adapters drop their firmware in a
+ *                suspend without it (btusb_suspend() says so): nothing is left to hear the gamepad.
  *   rwdt=N       start the southbridge's watchdog for N seconds as soon as the kernel is back from S3: a
  *                wake-up that hangs later, in a device or in user space, ends in a reset by itself. Whoever
  *                comes back alive stops it through /dev/watchdog (tools/wdt.py stop).
@@ -36,6 +39,7 @@
 #include <linux/pci.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
+#include <linux/usb.h>
 
 static bool fch;
 module_param(fch, bool, 0444);
@@ -43,6 +47,9 @@ MODULE_PARM_DESC(fch, "put the southbridge back as it was before the sleep");
 static int gpe = -1;
 module_param(gpe, int, 0444);
 MODULE_PARM_DESC(gpe, "general purpose event to enable as a wake source (11 for USB on the BC-250)");
+static bool btwake;
+module_param(btwake, bool, 0444);
+MODULE_PARM_DESC(btwake, "keep USB Bluetooth adapters able to wake the board from a hibernation");
 static unsigned int rwdt;
 module_param(rwdt, uint, 0444);
 MODULE_PARM_DESC(rwdt, "seconds of the southbridge watchdog started on the way back from S3 (0: none)");
@@ -224,6 +231,55 @@ static struct notifier_block bc250_pm_nb = {
 	.notifier_call = bc250_pm_pm,
 };
 
+/* The adapters told so. Each is kept from suspending by itself until the hibernation is over: that would undo it. */
+static struct usb_device *bt_held[4];
+static int bt_count;
+
+static int bt_may_wake(struct usb_device *udev, void *unused)
+{
+	int ret;
+
+	/* class, subclass and protocol of a Bluetooth adapter */
+	if (udev->descriptor.bDeviceClass != USB_CLASS_WIRELESS_CONTROLLER || udev->descriptor.bDeviceSubClass != 1 ||
+	    udev->descriptor.bDeviceProtocol != 1 || !device_may_wakeup(&udev->dev) || bt_count == ARRAY_SIZE(bt_held))
+		return 0;
+	/* Not waited for: an adapter that is being unplugged holds its lock and waits for this chain of notifiers. */
+	if (!usb_trylock_device(udev))
+		return 0;
+	ret = udev->state == USB_STATE_NOTATTACHED ? -ENODEV : pm_runtime_resume_and_get(&udev->dev);
+	if (!ret) {
+		ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0), USB_REQ_SET_FEATURE, USB_RECIP_DEVICE,
+				      USB_DEVICE_REMOTE_WAKEUP, 0, NULL, 0, USB_CTRL_SET_TIMEOUT);
+		bt_held[bt_count++] = usb_get_dev(udev);
+	}
+	usb_unlock_device(udev);
+	pr_info("bc250_pm: Bluetooth adapter %s may wake the board: %d\n", dev_name(&udev->dev), ret);
+	return 0;
+}
+
+static void bt_release(void)
+{
+	while (bt_count) {
+		pm_runtime_put(&bt_held[--bt_count]->dev);
+		usb_put_dev(bt_held[bt_count]);
+	}
+}
+
+static int bt_pm(struct notifier_block *nb, unsigned long action, void *data)
+{
+	if (action == PM_HIBERNATION_PREPARE)
+		usb_for_each_dev(NULL, bt_may_wake);
+	else if (action == PM_POST_HIBERNATION)
+		bt_release();
+	return NOTIFY_DONE;
+}
+
+/* After the Bluetooth core's own notifier, which puts the adapter into its suspend mode. */
+static struct notifier_block bt_nb = {
+	.notifier_call = bt_pm,
+	.priority = -1000,
+};
+
 static int bc250_pm_syscore_suspend(void *data)
 {
 	unsigned int i;
@@ -311,6 +367,8 @@ static int __init bc250_pm_init(void)
 		smi_b0 = ioremap(FCH_SMI_B0, 1);
 	register_syscore(&bc250_pm_syscore);
 	register_pm_notifier(&bc250_pm_nb);
+	if (btwake)
+		register_pm_notifier(&bt_nb);
 	set_prepare_sleep(bc250_pm_prepare_sleep);
 	pr_info("bc250_pm: loaded: fch=%d gpe=%d rwdt=%u; gpe0 port 0x%lx\n", fch, gpe, rwdt, gpe0_port);
 	return 0;
@@ -319,6 +377,10 @@ static int __init bc250_pm_init(void)
 static void __exit bc250_pm_exit(void)
 {
 	set_prepare_sleep(NULL);
+	if (btwake) {
+		unregister_pm_notifier(&bt_nb);
+		bt_release();
+	}
 	unregister_pm_notifier(&bc250_pm_nb);
 	unregister_syscore(&bc250_pm_syscore);
 	if (wdt_regs)

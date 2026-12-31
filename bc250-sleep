@@ -80,6 +80,8 @@ HIB_MODULE_ARGS="gpe=11"
 REG=$HOMEDIR/.steam/registry.vdf
 REGSAVE=$VAR/registry.vdf
 PARAM=/sys/module/bc250_pm/parameters
+# And for a hibernation, Bluetooth adapters keep listening for the gamepad.
+HIB_MODULE_ARGS="$HIB_MODULE_ARGS btwake=1"
 
 mkdir -p "$VAR" "$RUN"
 log() {
