@@ -82,6 +82,8 @@ REGSAVE=$VAR/registry.vdf
 PARAM=/sys/module/bc250_pm/parameters
 
 mkdir -p "$VAR" "$RUN"
+# The graphics buffers stay in memory for a hibernation: the session does not survive it otherwise.
+HIB_MODULE_ARGS="$HIB_MODULE_ARGS noswapout=1"
 log() {
 	echo "$(date '+%F %T') $*" >> "$LOG" 2> /dev/null
 	echo "bc250-sleep: $*" > /dev/kmsg 2> /dev/null
@@ -384,6 +386,30 @@ driver_check() {
 	exit 1
 }
 
+# The kernel copies every page in use, so the image has to fit into the other half of the memory, and the video memory
+# comes on top when the devices are frozen. Without that room the kernel gives up only after it has stopped the
+# graphics card, which may not start again then. So the room is made before: 512 MiB more than half of the memory
+# free, the video memory taken off. What programs have not used for long goes to the swap if that is needed.
+image_fits() {
+	local vram total free round
+	total=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+	sync
+	echo 3 > /proc/sys/vm/drop_caches 2> /dev/null
+	for round in 0 1 2 3 4 5 6 7; do
+		[ "$round" = 0 ] || echo 512M > /sys/fs/cgroup/memory.reclaim 2> /dev/null
+		vram=$(cat "/sys/bus/pci/devices/$CARD/mem_info_vram_used" 2> /dev/null)
+		case "$vram" in
+			'' | *[!0-9]*) log "the video memory in use cannot be read: no hibernation"; return 1 ;;
+		esac
+		vram=$((vram / 1024))
+		free=$(awk '/^MemFree:/ { print $2 }' /proc/meminfo)
+		[ $((free - vram)) -ge $((total / 2 + 524288)) ] && return 0
+		[ -w /sys/fs/cgroup/memory.reclaim ] || break
+	done
+	log "not enough free memory for a hibernation: $((free / 1024)) of $((total / 1024)) MiB, $((vram / 1024)) MiB in use on the graphics card"
+	return 1
+}
+
 # The hibernation. Returns 0 after a round trip, 1 when the board never left (the caller then takes the S3
 # sleep). The image is written by systemd's own helper, which also leaves the note for the next start
 # about where the image is.
@@ -412,13 +438,9 @@ hibernate_sleep() {
 	fi
 	# The image holds every page in use. The file cache is most of that on an idle system and can be read
 	# again from the disk, so it is dropped: less to write on the way down and to read on the way up. What
-	# programs hold stays in memory as far as it fits (the kernel's own limit is about half of the memory):
-	# nothing is pushed out to swap that does not have to be.
+	# programs hold stays in memory as far as it fits: image_fits has made the room it needs.
 	sync
 	echo 3 > /proc/sys/vm/drop_caches 2> /dev/null
-	# With a game in memory the image is as large as it may be, and the display driver, which moves the
-	# video memory to ordinary memory only when the devices are frozen, finds nothing left: such a
-	# hibernation fails after about a minute ("evicting device resources failed") and the S3 sleep is taken.
 	size=$(cat /sys/power/image_size 2> /dev/null)
 	awk '/^MemTotal:/ { print $2 * 1024 }' /proc/meminfo > /sys/power/image_size 2> /dev/null
 	echo "bc250-sleep: mark for the kernel log" > /dev/kmsg
@@ -469,6 +491,8 @@ if [ "$WANT" = hibernate ]; then
 		log "the driver is not on the card or its flag is not seen: taking the S3 sleep"
 	elif ! awk 'NR > 1 && $1 !~ /zram/ { found = 1 } END { exit !found }' /proc/swaps; then
 		log "no swap file for the image: taking the S3 sleep"
+	elif ! image_fits; then
+		log "taking the S3 sleep"
 	else
 		hibernate_sleep && exit 0
 		log "taking the S3 sleep instead"

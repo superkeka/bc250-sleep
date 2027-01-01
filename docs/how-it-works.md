@@ -31,6 +31,19 @@ back. Each step below adds one missing piece.
   the old way is taken: the display session is closed and the driver comes off the card for the sleep.
 - **The display clock** (`kick`). The first change of the display clock dividers after a sleep is not applied
   (a 4K picture stays flat green) unless the register is written once with its own value.
+- **The graphics buffers** (`noswapout=1`, hibernation only). Since kernel 6.17 amdgpu moves its buffers out to
+  shmem before the image is made. A buffer that Xwayland shares with gamescope does not come back from there,
+  and gamescope starts again after the wake-up, with Steam and the game
+  ([drm/amd 6263](https://gitlab.freedesktop.org/drm/amd/-/issues/6263)). The module skips that step, so the
+  driver needs no patch. The buffers then stay in ordinary memory and have to fit into the image:
+  `bc250-sleep` makes the room first, and takes the S3 sleep when there is not enough.
+  By hand, with no game open: `sudo rmmod bc250_pm; sudo insmod /etc/bc250-sleep/src/bc250_pm.ko gpe=11
+  noswapout=1`, then `cat /sys/module/bc250_pm/parameters/noswapout` has to say `Y`. Then
+  `sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`, and compare in MiB: "free" in `free -m`, less the video
+  memory in use (`echo $(($(cat /sys/bus/pci/devices/0000:01:00.0/mem_info_vram_used) / 1048576))`), has to be
+  at least half of "total" plus 512. With less, do not hibernate: the kernel can give up after it has stopped the
+  graphics card, and then only a power cut helps. Afterwards `sudo rmmod bc250_pm`: `bc250-sleep` loads it again
+  with the options S3 needs.
 - **A watchdog** (`rwdt=240`) runs from the kernel's return until the script stops it, so a wake-up that
   hangs after the firmware ends in a reset by itself.
 

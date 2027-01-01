@@ -21,6 +21,10 @@
  *                wake-up that hangs later, in a device or in user space, ends in a reset by itself. Whoever
  *                comes back alive stops it through /dev/watchdog (tools/wdt.py stop).
  *
+ *   noswapout=1  for a hibernation: amdgpu leaves its buffers in memory. Since kernel 6.17 it also moves them out
+ *                to shmem, and a buffer that Xwayland shares with gamescope does not come back from there: the
+ *                display session is lost right after the wake-up (drm/amd issue 6263).
+ *
  * At run time (root only):
  *   kick         writing anything reads the display clock dividers of the graphics card (DENTIST_DISPCLK_CNTL)
  *                and writes the same value back: without that the first change of the display clock after a
@@ -33,6 +37,7 @@
 #include <linux/io.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
+#include <linux/objtool.h>
 #include <linux/pci.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
@@ -46,6 +51,10 @@ MODULE_PARM_DESC(gpe, "general purpose event to enable as a wake source (11 for 
 static unsigned int rwdt;
 module_param(rwdt, uint, 0444);
 MODULE_PARM_DESC(rwdt, "seconds of the southbridge watchdog started on the way back from S3 (0: none)");
+
+static bool noswapout;
+module_param(noswapout, bool, 0444);
+MODULE_PARM_DESC(noswapout, "keep amdgpu from moving its buffers to shmem for a hibernation");
 
 /* The southbridge's power-management registers, behind an index and a data port. */
 #define PM_INDEX_PORT 0xcd6
@@ -203,6 +212,61 @@ static int bc250_pm_prepare_sleep(u8 state, u32 pm1a, u32 pm1b)
 	return 0;
 }
 
+/*
+ * ttm_device_prepare_hibernation() returns 0 at once, as if there was nothing to move. It is called for a
+ * hibernation only. The probe goes on to an empty function instead of the one it sits on.
+ */
+asm(
+"	.text\n"
+"	.type	bc250_pm_return, @function\n"
+"bc250_pm_return:\n"
+	ANNOTATE_NOENDBR "\n"
+	ASM_RET
+"	.size	bc250_pm_return, .-bc250_pm_return\n"
+);
+extern void bc250_pm_return(void);
+
+static int skip_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	regs_set_return_value(regs, 0);
+	instruction_pointer_set(regs, (unsigned long)bc250_pm_return);
+	return 1;
+}
+NOKPROBE_SYMBOL(skip_pre);
+
+/* The same way out is tried on a function of our own first. */
+static noinline __used int skip_test_target(void)
+{
+	barrier();
+	return 1;
+}
+
+static struct kprobe skip_test = { .symbol_name = "skip_test_target", .pre_handler = skip_pre };
+static struct kprobe skip_swapout = { .symbol_name = "ttm_device_prepare_hibernation", .pre_handler = skip_pre };
+
+/* An error here keeps the module from loading: without the probe a hibernation would lose the session. */
+static int noswapout_init(void)
+{
+	int (*volatile target)(void) = skip_test_target;	/* the compiler must not know the result */
+	int ret = register_kprobe(&skip_test);
+
+	if (!ret) {
+		ret = target() ? -EOPNOTSUPP : 0;
+		unregister_kprobe(&skip_test);
+	}
+	if (!ret) {
+		ret = register_kprobe(&skip_swapout);
+		if (ret == -ENOENT) {
+			/* Kernels before 6.17 do not have the function: nothing to skip. */
+			noswapout = false;
+			return 0;
+		}
+	}
+	if (ret)
+		pr_err("bc250_pm: noswapout: the probe does not work here: %d\n", ret);
+	return ret;
+}
+
 static void (*set_prepare_sleep)(int (*func)(u8 sleep_state, u32 pm1a_ctrl, u32 pm1b_ctrl));
 
 static int bc250_pm_pm(struct notifier_block *nb, unsigned long action, void *data)
@@ -307,6 +371,15 @@ static int __init bc250_pm_init(void)
 		return -ENOENT;
 	if (rwdt)
 		wdt_regs = ioremap(WDT_REGS, 8);
+	if (noswapout) {
+		int ret = noswapout_init();
+
+		if (ret) {
+			if (wdt_regs)
+				iounmap(wdt_regs);
+			return ret;
+		}
+	}
 	if (fch)
 		smi_b0 = ioremap(FCH_SMI_B0, 1);
 	register_syscore(&bc250_pm_syscore);
@@ -318,6 +391,8 @@ static int __init bc250_pm_init(void)
 
 static void __exit bc250_pm_exit(void)
 {
+	if (noswapout)
+		unregister_kprobe(&skip_swapout);
 	set_prepare_sleep(NULL);
 	unregister_pm_notifier(&bc250_pm_nb);
 	unregister_syscore(&bc250_pm_syscore);
